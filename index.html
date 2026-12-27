@@ -1,0 +1,291 @@
+<!DOCTYPE html>
+<html lang="de">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#16181b">
+<title>Gina Brew</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon-192.png">
+<style>
+:root{color-scheme:dark;--bg:#16181b;--panel:#23262b;--ink:#f3f1ec;--mute:#a5a9b0;--coffee:#d99a5b;--water:#6fc3e8;--ok:#7bd48a;--over:#ff7b66}
+*{box-sizing:border-box;min-width:0}
+body{margin:0 auto;max-width:560px;min-height:100dvh;padding:14px 16px 24px;background:var(--bg);color:var(--ink);font:16px/1.45 system-ui,sans-serif;display:flex;flex-direction:column;gap:14px}
+header,.row{display:flex;align-items:center;gap:10px}
+header b{font-size:19px;flex:1}
+#stat{color:var(--mute);font-size:14px}
+button,input{font:inherit;color:inherit;border:0;border-radius:12px;background:var(--panel);min-height:48px;padding:0 16px}
+button{cursor:pointer;font-weight:600}
+button:disabled{opacity:.4}
+button.main{background:var(--ink);color:#16181b;flex:2}
+.row>button{flex:1}
+:focus-visible{outline:3px solid var(--water);outline-offset:2px}
+#hint{margin:0;font-size:18px;min-height:52px}
+#g{font-size:min(29vw,150px);line-height:1;font-weight:300;font-variant-numeric:tabular-nums;letter-spacing:-.04em;text-align:right}
+#g small{font-size:.3em;color:var(--mute);letter-spacing:0}
+#bar{height:22px;border-radius:11px;background:var(--panel);overflow:hidden}
+#fill{height:100%;width:0;background:var(--coffee)}
+dl{display:grid;grid-template-columns:minmax(0,1.6fr) repeat(3,minmax(0,1fr));gap:8px;margin:0}dd small{font-size:14px;color:var(--mute)}
+dt{color:var(--mute);font-size:14px}dd{margin:0;font-size:22px;font-variant-numeric:tabular-nums}
+svg{width:100%;height:150px;background:var(--panel);border-radius:12px;display:block}
+input{width:100px;text-align:right}
+label{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:5px 0}
+summary{cursor:pointer;padding:10px 0;font-weight:600}
+details{border-top:1px solid #383c43}
+#log{list-style:none;padding:0;margin:0}#log li{padding:6px 0;font-variant-numeric:tabular-nums}
+.note{color:var(--mute);font-size:14px;margin:4px 0}
+</style>
+</head>
+<body>
+<header><b>Gina Brew</b><span id="stat">nicht verbunden</span></header>
+<div class="row"><button id="connect" class="main">Mit Gina verbinden</button><button id="demo">Demo</button></div>
+<p id="hint" aria-live="polite">Gina einschalten und verbinden. Oder die Demo ohne Waage ansehen.</p>
+<div id="g">0.0<small> g</small></div>
+<div id="bar"><div id="fill"></div></div>
+<dl><div><dt>Zeit</dt><dd><span id="time">0:00</span> <small id="goal"></small></dd></div><div><dt>Kaffee</dt><dd id="dose">–</dd></div><div><dt>Ziel</dt><dd id="target">–</dd></div><div><dt>Fluss g/s</dt><dd id="flow">0.0</dd></div></dl>
+<div class="row"><button id="tare" disabled>Tara</button><button id="next" class="main" disabled>Kaffee übernehmen</button></div>
+<svg id="chart" role="img" aria-label="Gewicht über Zeit"></svg>
+<details><summary>Rezept und Kalibrierung</summary>
+<label>Verhältnis 1 : <input id="ratio" type="number" inputmode="decimal" min="5" max="30" step="0.5"></label>
+<label>Zielzeit in min:s <input id="goalin" type="text" inputmode="text" placeholder="3:00"></label>
+<label>Referenzgewicht in g <input id="ref" type="number" inputmode="decimal" min="20" step="0.1"></label>
+<div class="row"><button id="cal">Kalibrieren</button><button id="calreset">Zurücksetzen</button></div>
+<p class="note">Erst Tara, dann das bekannte Gewicht auflegen und kalibrieren. Der Wert bleibt in dieser App, auf die Gina wird nichts geschrieben.</p>
+<p class="note" id="diag"></p>
+<p class="note" id="bdiag"></p>
+</details>
+<details id="inst"><summary>Als App installieren</summary>
+<div class="row"><button id="install" class="main">App installieren</button></div>
+<p class="note" id="idiag">Wird geprüft …</p>
+</details>
+<details><summary>Letzte Brühungen</summary><ul id="log"></ul></details>
+<script>
+{
+const $=i=>document.getElementById(i);
+const id=n=>`9134152${n}-bac2-42d9-bbb3-942f7a10976c`;
+const load=(k,d)=>{try{return JSON.parse(localStorage.getItem('gina.'+k))??d}catch{return d}};
+const save=(k,v)=>{try{localStorage.setItem('gina.'+k,JSON.stringify(v))}catch{}};
+const median=a=>[...a].sort((x,y)=>x-y)[a.length>>1];
+const clock=s=>`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
+
+let device,demoTimer,wake,wanted=false,connected=false;
+let factory=21728,custom=load('cal',null);   // Zählwerte pro kg
+let raws=[],smooth=[],zero=null,net=0,rate=0;
+let phase='dose',dose=0,target=0,start=null,above=null,points=[],elapsed=0;
+let battery='',batTimer,ratio=load('ratio',16),goal=load('goal',180);
+$('ratio').value=ratio;$('goalin').value=clock(goal);$('goal').textContent='/ '+clock(goal);
+
+const factor=()=>custom||factory;
+const say=t=>$('hint').textContent=t;
+const mean=a=>a.reduce((x,y)=>x+y,0)/a.length;
+const recent=()=>mean(smooth.slice(-8).map(p=>p.v));
+
+// ---- Waage: Rohwerte -> Gramm ----
+function onRaw(v){
+  const now=performance.now();
+  raws.push(v);if(raws.length>5)raws.shift();
+  if(raws.length<5)return;                    // Median über 5 filtert die bekannten Ausreißer
+  smooth.push({t:now,v:median(raws)});
+  while(smooth.length>30)smooth.shift();
+  if(zero===null){if(smooth.length<8)return;tare()}
+  net=(median(raws)-zero)*1000/factor();
+  const old=smooth.find(p=>now-p.t<=2000);
+  rate=now-old.t>500?(median(raws)-old.v)*1000/factor()/((now-old.t)/1000):0;
+  if(phase==='brew'){
+    if(start===null){
+      if(net>2){above??=now;if(now-above>400){start=above;say(`Gießen bis ${target} g.`)}}else above=null;
+    }
+    if(start!==null){
+      elapsed=(now-start)/1000;
+      if(!points.length||elapsed-points.at(-1)[0]>=.25)points.push([elapsed,net]);
+      if(net>=target-1)say(elapsed>=goal?`Zielzeit ${clock(goal)} erreicht. Fertig, sobald alles durchgelaufen ist.`:`Wasser ist drin. Durchlaufen lassen bis etwa ${clock(goal)}.`);
+    }
+  }
+  draw();
+}
+function tare(){if(smooth.length)zero=recent()}
+
+function draw(){
+  const shown=Math.abs(net)<.05?0:net,brew=phase!=='dose';
+  $('g').firstChild.data=shown.toFixed(1);
+  $('time').textContent=clock(elapsed);
+  $('dose').textContent=brew?dose.toFixed(1):'–';
+  $('target').textContent=brew?target:'–';
+  $('flow').textContent=(phase==='brew'?Math.max(0,rate):0).toFixed(1);
+  const f=$('fill').style;
+  f.width=(brew?Math.min(100,Math.max(0,net/target*100)):0)+'%';
+  f.background=`var(--${net>target+5?'over':net>=target-1?'ok':'water'})`;
+  $('diag').textContent=`Faktor ${factor()} Zählwerte/kg${custom?' (eigene Kalibrierung)':' (aus der Gina)'}, Rohwert ${raws.at(-1)??'–'}`;
+  chart();
+}
+function chart(){
+  const s=$('chart'),w=s.clientWidth,h=150;
+  if(!brewing()){s.innerHTML='';return}
+  const T=Math.max(goal*1.1,elapsed*1.05),G=Math.max(target*1.15,...points.map(p=>p[1]));
+  const x=t=>t/T*w,y=g=>h-6-Math.max(0,g)/G*(h-12);
+  s.setAttribute('viewBox',`0 0 ${w} ${h}`);
+  s.innerHTML=`<line x1="0" x2="${w}" y1="${y(target)}" y2="${y(target)}" stroke="#7bd48a" stroke-dasharray="5 5"/><line x1="${x(goal)}" x2="${x(goal)}" y1="0" y2="${h}" stroke="#d99a5b" stroke-dasharray="5 5"/><text x="${x(goal)-6}" y="${h-8}" text-anchor="end" font-size="14" fill="#d99a5b">${clock(goal)}</text><polyline fill="none" stroke="#6fc3e8" stroke-width="3" stroke-linejoin="round" points="${points.map(p=>x(p[0]).toFixed(1)+','+y(p[1]).toFixed(1)).join(' ')}"/>`;
+}
+const brewing=()=>phase!=='dose';
+
+function reset(){
+  phase='dose';dose=target=elapsed=0;start=above=null;points=[];
+  $('next').textContent='Kaffee übernehmen';
+  $('tare').disabled=false;
+  say('Leere Gina mit Filter: Tara. Dann Kaffee einfüllen und übernehmen.');draw();
+}
+$('tare').onclick=()=>{tare();net=0;draw()};
+$('next').onclick=()=>{
+  if(phase==='dose'){
+    const d=(recent()-zero)*1000/factor();
+    if(d<3){say('Noch kein Kaffee auf der Waage (unter 3 g).');return}
+    dose=d;target=Math.round(dose*ratio);phase='brew';tare();net=0;
+    $('next').textContent='Fertig';$('tare').disabled=true;
+    say(`${dose.toFixed(1)} g Kaffee, also ${target} g Wasser. Die Uhr startet beim Aufgießen.`);
+  }else if(phase==='brew'){
+    if(start===null){reset();return}
+    phase='done';$('next').textContent='Neue Brühung';
+    say(`Fertig: ${net.toFixed(0)} g Wasser in ${clock(elapsed)}.`);
+    if(!demoTimer){const l=load('log',[]);l.unshift({d:Date.now(),dose,water:net,time:elapsed});save('log',l.slice(0,50));history_()}
+  }else{tare();net=0;reset()}
+  draw();
+};
+function history_(){
+  const l=load('log',[]);$('log').replaceChildren(...(l.length?l.map(b=>`${new Date(b.d).toLocaleString('de-DE',{dateStyle:'short',timeStyle:'short'})}: ${b.dose.toFixed(1)} g / ${b.water.toFixed(0)} g / ${clock(b.time)}`):['Noch keine.']).map(t=>{const e=document.createElement('li');e.textContent=t;return e}));
+}
+$('ratio').onchange=e=>{const r=+e.target.value;if(r>=5&&r<=30){ratio=r;save('ratio',r);if(phase==='brew'){target=Math.round(dose*ratio);draw()}}else e.target.value=ratio};
+$('goalin').onchange=e=>{
+  const m=e.target.value.trim().match(/^(\d{1,2})(?:[:.,](\d{1,2}))?$/),t=m?+m[1]*60+ +(m[2]||0):0;
+  if(t>=30&&t<=3600){goal=t;save('goal',t)}
+  e.target.value=clock(goal);$('goal').textContent='/ '+clock(goal);draw();
+};
+$('cal').onclick=()=>{
+  const ref=+$('ref').value,delta=smooth.length&&zero!==null?recent()-zero:0;
+  const f=Math.round(delta*1000/ref);
+  if(phase!=='dose'||!(ref>=20)||Math.abs(f/factory-1)>.2){say('Kalibrierung nicht übernommen: vor dem Brühen, mit Tara und mindestens 20 g Referenzgewicht. Mehr als 20 % Abweichung wird abgelehnt.');return}
+  custom=f;save('cal',f);say('Kalibrierung gespeichert.');
+};
+$('calreset').onclick=()=>{custom=null;save('cal',null);say('Werkswert der Gina ist wieder aktiv.')};
+
+// ---- Bluetooth ----
+function status(t){$('stat').textContent=t+(connected&&battery!==''?`, Akku ${battery}${battery==='…'?'':' %'}`:'')}
+function ready(){
+  $('tare').disabled=phase!=='dose';$('next').disabled=false;
+  $('connect').textContent='Trennen';$('demo').hidden=true;
+}
+async function lock(){try{wake=await navigator.wakeLock?.request('screen')}catch{}}
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&connected)lock()});
+
+async function open_(){
+  const gatt=await device.gatt.connect();
+  const svc=await gatt.getPrimaryService(id(1));
+  try{const c=(await (await svc.getCharacteristic(id(3))).readValue()).getUint32(0,true);if(c>5000&&c<100000)factory=c}catch{}
+  raws=[];
+  const w=await svc.getCharacteristic(id(2));
+  w.oncharacteristicvaluechanged=e=>onRaw(e.target.value.getUint32(0,true));
+  await w.startNotifications();
+  connected=true;status('verbunden');ready();lock();
+  watchBattery(gatt);
+}
+// Direkt nach dem Verbinden liefert Lesen laut Protokoll-Notizen immer 100.
+// Darum: Meldungen gelten sofort, gelesene Werte erst nach 60 s, bis dahin "Akku …".
+async function watchBattery(gatt){
+  clearInterval(batTimer);battery='…';status('verbunden');
+  const t0=performance.now(),info=t=>$('bdiag').textContent='Akku: '+t;
+  const show=(v,how)=>{battery=v;info(`${v} % (${how})`);status('verbunden')};
+  let c;
+  try{c=await (await gatt.getPrimaryService('battery_service')).getCharacteristic('battery_level')}
+  catch(e){battery='';info('nicht verfügbar, '+e.message);status('verbunden');return}
+  let notified=false;
+  c.oncharacteristicvaluechanged=e=>{ // feuert auch bei readValue()
+    const v=e.target.value.getUint8(0);
+    if(reading)return;
+    notified=true;show(v,'gemeldet');
+  };
+  let reading=false;
+  const read=async()=>{
+    if(reading||notified||!connected)return;
+    reading=true;
+    try{const v=(await c.readValue()).getUint8(0);
+      if(performance.now()-t0>=60000||v!==100)show(v,'gelesen');else info('100 % gelesen, noch nicht verlässlich')}
+    catch(e){info('Lesefehler, '+e.message)}
+    reading=false;
+  };
+  try{await c.startNotifications()}catch(e){info('keine Meldungen, '+e.message)}
+  await read();
+  batTimer=setInterval(read,15000);
+}
+async function dropped(){
+  connected=false;battery='';clearInterval(batTimer);
+  for(let i=1;wanted&&i<=5;i++){
+    status(`Verbindung weg, Versuch ${i}/5`);
+    await new Promise(r=>setTimeout(r,1500));
+    if(!wanted)return;
+    try{await open_();return}catch{}
+  }
+  if(wanted)stop();
+}
+function stop(){
+  wanted=connected=false;clearInterval(demoTimer);clearInterval(batTimer);battery='';demoTimer=null;wake?.release?.();
+  try{device?.gatt.disconnect()}catch{}
+  raws=[];smooth=[];zero=null;net=0;reset();
+  $('tare').disabled=$('next').disabled=true;$('demo').hidden=false;
+  $('connect').textContent='Mit Gina verbinden';status('nicht verbunden');say('Gina einschalten und verbinden.');
+}
+$('connect').onclick=async()=>{
+  if(wanted||demoTimer){stop();return}
+  if(!navigator.bluetooth){say('Dieser Browser kann kein Web Bluetooth. Bitte Chrome auf Android benutzen und die Seite über https öffnen.');return}
+  try{
+    device=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'GINA'},{services:[id(1)]}],optionalServices:[id(1),'battery_service']});
+    wanted=true;status('verbinde …');
+    device.ongattserverdisconnected=()=>{if(wanted&&connected)dropped()};
+    await open_();reset();
+  }catch(e){
+    if(e.name==='NotFoundError'){say('Keine Gina ausgewählt. Sie darf nicht gleichzeitig mit der alten App verbunden sein.');wanted=false;return}
+    stop();say('Verbindung fehlgeschlagen: '+e.message);
+  }
+};
+
+// ---- Demo: simulierte Rohwerte laufen durch denselben Code ----
+$('demo').onclick=()=>{
+  const t0=performance.now();let n=0,b0=null;
+  reset();ready();status('Demo');
+  demoTimer=setInterval(()=>{
+    const now=performance.now(),t=(now-t0)/1000;
+    let g=Math.min(18,Math.max(0,(t-2)*6));
+    if(phase!=='dose'){b0??=now;const b=(now-b0)/1000-2;g=18+Math.min(target,b<0?0:b<10?b*5:b<40?50:50+(b-40)*4)}
+    let v=26944+g*21.728+(Math.random()-.5)*4;
+    if(++n%270===0)v=3997;
+    onRaw(Math.round(v));
+  },100);
+};
+history_();
+// ---- Installation ----
+let prompt_=null,swInfo='läuft nicht';
+const missing=[];
+async function check(){
+  if(matchMedia('(display-mode: standalone)').matches){$('inst').hidden=true;return}
+  missing.length=0;
+  for(const f of ['manifest.webmanifest','sw.js','icon-192.png','icon-512.png']){
+    try{const a=await fetch(f,{cache:'no-store'});if(!a.ok)missing.push(`${f} (${a.status})`)}catch{missing.push(f)}
+  }
+  try{if(!navigator.serviceWorker)swInfo='nicht verfügbar';else{await navigator.serviceWorker.register('sw.js');swInfo='ok'}}catch(e){swInfo=e.message}
+  info();
+}
+function info(){
+  const v=navigator.userAgent.match(/(SamsungBrowser|OPR|EdgA|Firefox|Chrome)\/(\d+)/);
+  $('idiag').textContent=[
+    `HTTPS: ${isSecureContext?'ok':'nein'}`,`Dateien: ${missing.length?'es fehlt '+missing.join(', '):'ok'}`,`Offline-Teil: ${swInfo}`,
+    `Bluetooth: ${navigator.bluetooth?'ok':'nein'}`,`Browser: ${v?v[1]+' '+v[2]:'unbekannt'}`,`Installieren: ${prompt_?'bereit':'von Chrome (noch) nicht angeboten'}`].join(' · ');
+}
+addEventListener('beforeinstallprompt',e=>{e.preventDefault();prompt_=e;info()});
+addEventListener('appinstalled',()=>{prompt_=null;$('idiag').textContent='Installiert. Das Icon liegt auf dem Startbildschirm oder in der App-Übersicht.'});
+$('install').onclick=async()=>{
+  if(!prompt_){info();say('Chrome bietet die Installation gerade nicht an. Details stehen unter „Als App installieren“.');return}
+  const p=prompt_;prompt_=null;await p.prompt();
+};
+check();
+}
+</script>
+</body>
+</html>
